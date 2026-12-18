@@ -1,0 +1,108 @@
+from datetime import datetime, timezone
+import json
+from typing import Any, Dict, List, Optional
+
+from {{ store_slug }}.services.contracts import get_store_id
+from {{ store_slug }}.services.tools import (
+    calculate_discount_percent,
+    canonicalize_url,
+    clean_title,
+    extract_model_and_mpn,
+    normalize_brand,
+    normalize_specs,
+    validate_gtin,
+)
+
+
+def parse_category_page(
+    html: str,
+    country: Dict[str, Any],
+    category: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Parse a category/search listing page into DiscoveredUrlItem dicts.
+
+    Implement store-specific product card selectors here.
+    """
+    _ = (html, country, category)
+    return []
+
+
+def parse_pdp_page(
+    html: str,
+    sku: str,
+    country: Dict[str, Any],
+    category: Optional[Dict[str, Any]] = None,
+    url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Parse a product detail page into a ProductDetailItem dict.
+
+    Implement store-specific PDP selectors and JSON-LD extraction here.
+    """
+    _ = html
+    c_code = country.get("code", "{{ country_code }}")
+    domain = country.get("domain", "{{ allowed_domain }}")
+    currency = country.get("currency", "{{ currency }}")
+    store_id = country.get("store_id") or get_store_id("{{ store_slug }}", c_code)
+
+    title = clean_title("")
+    brand = normalize_brand(None)
+    specs_dict = normalize_specs({})
+    current_price: Optional[float] = None
+    original_price: Optional[float] = None
+    in_stock = False
+    discount_percent = (
+        None if current_price is None else (calculate_discount_percent(current_price, original_price) or 0.0)
+    )
+    model_number = extract_model_and_mpn(title, specs_dict, brand=brand)
+    gtin: Optional[str] = None
+    if gtin and not validate_gtin(gtin):
+        gtin = None
+
+    breadcrumbs: List[str] = []
+    category_path = " > ".join(breadcrumbs)
+    cat_id = (category or {}).get("id", "")
+    cat_name = (category or {}).get("name", "") or category_path
+
+    raw_attributes_envelope = {
+        "category_path": category_path,
+        "breadcrumbs": breadcrumbs,
+        "model_number": model_number,
+        "mpn": model_number,
+        "gtin": gtin,
+        "ean_or_upc": gtin,
+        "model_name": None,
+        "condition": "New",
+        "discount_percent": discount_percent,
+        "price_source": "pdp",
+        "variant_dimensions": {},
+        "images": [],
+        "feature_bullets": [],
+        "family_id": None,
+        "specs": specs_dict,
+    }
+
+    pdp_url = canonicalize_url(url or f"https://{domain}/product/{sku}")
+
+    return {
+        "sku": sku,
+        "url": pdp_url,
+        "title": title,
+        "brand": brand,
+        "model_number": model_number,
+        "current_price": current_price,
+        "original_price": original_price,
+        "currency": currency,
+        "country_code": c_code,
+        "in_stock": in_stock,
+        "seller_name": None,
+        "express_delivery": False,
+        "rating": None,
+        "rating_count": None,
+        "images": [],
+        "specifications": specs_dict,
+        "store_id": store_id,
+        "category_id": cat_id,
+        "category_name": cat_name,
+        "raw_attributes_json": json.dumps(raw_attributes_envelope, ensure_ascii=False),
+        "scraped_at_utc": datetime.now(timezone.utc).isoformat(),
+    }

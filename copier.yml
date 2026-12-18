@@ -1,0 +1,31 @@
+_subdirectory: template
+
+_skip_if_exists:
+  - "{{ store_slug }}/parsers.py"
+  - "{{ store_slug }}/settings.py"
+  - "tests/test_category_parser.py"
+  - "tests/test_product_parser.py"
+  - "tests/fixtures/*"
+
+store_name:
+  type: str
+  help: Human-readable store name (e.g., Carrefour, Sharaf DG)
+
+store_slug:
+  type: str
+  help: Python package & Redis store slug (lowercase, e.g., carrefour, sharaf_dg)
+  validator: "{% if not store_slug.isidentifier() or store_slug != store_slug.lower() %}Must be a lowercase Python identifier (letters, digits, underscores){% endif %}"
+
+allowed_domain:
+  type: str
+  help: Primary allowed domain without scheme (e.g., www.carrefouruae.com)
+
+country_code:
+  type: str
+  default: ae
+  help: Lowercase ISO country code
+
+currency:
+  type: str
+  default: AED
+  help: Uppercase ISO currency code
