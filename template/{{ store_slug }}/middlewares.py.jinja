@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import random
+import time
 import uuid
 from typing import Dict, Optional, Union
 
@@ -130,6 +131,9 @@ class CurlCffiDownloaderMiddleware:
         warmup_url: str = "https://{{ allowed_domain }}/",
         retry_backoff_base: float = DEFAULT_RETRY_BACKOFF_BASE,
         retry_backoff_max: float = DEFAULT_RETRY_BACKOFF_MAX,
+        download_delay: float = 0.0,
+        randomize_download_delay: bool = True,
+        download_delay_jitter: Optional[float] = None,
     ):
         self.impersonate = impersonate
         self.timeout = timeout
@@ -139,12 +143,20 @@ class CurlCffiDownloaderMiddleware:
         self.warmup_url = warmup_url
         self.retry_backoff_base = retry_backoff_base
         self.retry_backoff_max = retry_backoff_max
+        self.download_delay = max(0.0, float(download_delay))
+        self.randomize_download_delay = bool(randomize_download_delay)
+        if download_delay_jitter is not None:
+            self.download_delay_jitter = max(0.0, float(download_delay_jitter))
+        else:
+            self.download_delay_jitter = 0.5 if self.randomize_download_delay else 0.0
 
         self.session: Optional[AsyncSession] = None
         self.session_id = self._new_session_id()
         self.request_count = 0
         self._force_rotate = False
         self._lock = asyncio.Lock()
+        self._rate_lock = asyncio.Lock()
+        self._next_allowed_at = 0.0
 
     @classmethod
     def from_crawler(cls, crawler):
@@ -158,6 +170,14 @@ class CurlCffiDownloaderMiddleware:
         warmup_url = settings.get("SESSION_WARMUP_URL", "https://{{ allowed_domain }}/")
         retry_backoff_base = settings.getfloat("RETRY_BACKOFF_BASE", DEFAULT_RETRY_BACKOFF_BASE)
         retry_backoff_max = settings.getfloat("RETRY_BACKOFF_MAX", DEFAULT_RETRY_BACKOFF_MAX)
+        download_delay = settings.getfloat("DOWNLOAD_DELAY", 0.0)
+        raw_jitter = settings.get("DOWNLOAD_DELAY_JITTER")
+        if raw_jitter is not None:
+            download_delay_jitter = max(0.0, float(raw_jitter))
+            randomize_download_delay = download_delay_jitter > 0.0
+        else:
+            randomize_download_delay = settings.getbool("RANDOMIZE_DOWNLOAD_DELAY", True)
+            download_delay_jitter = 0.5 if randomize_download_delay else 0.0
 
         mw = cls(
             impersonate=impersonate,
@@ -168,9 +188,25 @@ class CurlCffiDownloaderMiddleware:
             warmup_url=warmup_url,
             retry_backoff_base=retry_backoff_base,
             retry_backoff_max=retry_backoff_max,
+            download_delay=download_delay,
+            randomize_download_delay=randomize_download_delay,
+            download_delay_jitter=download_delay_jitter,
         )
         crawler.signals.connect(mw.spider_closed, signal=signals.spider_closed)
         return mw
+
+    async def _wait_download_delay(self) -> None:
+        if self.download_delay <= 0.0:
+            return
+        async with self._rate_lock:
+            now = time.monotonic()
+            wait_for = max(0.0, self._next_allowed_at - now)
+            jitter = self.download_delay_jitter if self.randomize_download_delay else 0.0
+            factor = random.uniform(max(0.0, 1.0 - jitter), 1.0 + jitter) if jitter > 0.0 else 1.0
+            step = self.download_delay * factor
+            self._next_allowed_at = max(now, self._next_allowed_at) + step
+        if wait_for > 0.0:
+            await asyncio.sleep(wait_for)
 
     @staticmethod
     def _new_session_id() -> str:
@@ -263,6 +299,8 @@ class CurlCffiDownloaderMiddleware:
         proxies = {"http": proxy, "https": proxy} if proxy else None
         timeout = request.meta.get("download_timeout", self.timeout)
 
+        await self._wait_download_delay()
+
         try:
             res = await session.request(
                 method=request.method,
@@ -275,17 +313,40 @@ class CurlCffiDownloaderMiddleware:
                 allow_redirects=not request.meta.get("dont_redirect", False),
             )
         except Exception as exc:
-            logger.warning("CurlCffi request failed for %s: %s", request.url, exc)
+            retry_attempt = int(request.meta.get("retry_times", 0) or 0)
+            backoff_delay = compute_retry_backoff(
+                retry_attempt,
+                base_delay=self.retry_backoff_base,
+                max_delay=self.retry_backoff_max,
+            )
+            logger.warning(
+                "CurlCffi request failed for %s (retry=%d): %s; backing off %.2fs and scheduling session rotation",
+                request.url,
+                retry_attempt,
+                exc,
+                backoff_delay,
+            )
             async with self._lock:
                 if self.session is session:
                     self._force_rotate = True
+            if backoff_delay > 0:
+                await asyncio.sleep(backoff_delay)
             raise IOError(f"CurlCffi request error for {request.url}: {exc}") from exc
 
         final_url = str(res.url or request.url)
         status = res.status_code
-
         raw_headers = dict(res.headers)
-        if is_store_blocked(res.content, status, headers=raw_headers):
+        body_bytes = res.content if isinstance(res.content, (bytes, bytearray)) else str(res.content or "").encode("utf-8")
+
+        retry_reason: Optional[str] = None
+        if status == 0:
+            retry_reason = "status=0"
+        elif request.method.upper() == "GET" and status == 200 and len(body_bytes.strip()) == 0:
+            retry_reason = "empty 200 body"
+        elif is_store_blocked(body_bytes, status, headers=raw_headers):
+            retry_reason = f"block/CAPTCHA (status={status})"
+
+        if retry_reason is not None:
             retry_attempt = int(request.meta.get("retry_times", 0) or 0)
             retry_after = _get_header_ci(raw_headers, "retry-after")
             backoff_delay = compute_retry_backoff(
@@ -295,16 +356,16 @@ class CurlCffiDownloaderMiddleware:
                 max_delay=self.retry_backoff_max,
             )
             logger.warning(
-                "{{ store_name }} block/CAPTCHA detected for %s (status=%d, retry=%d); backing off %.2fs and scheduling session rotation",
+                "{{ store_name }} transient failure [%s] for %s (retry=%d); backing off %.2fs and scheduling session rotation",
+                retry_reason,
                 final_url,
-                status,
                 retry_attempt,
                 backoff_delay,
             )
             async with self._lock:
                 if self.session is session:
                     self._force_rotate = True
-            if status == 200:
+            if status in (0, 200):
                 status = 503
             if backoff_delay > 0:
                 await asyncio.sleep(backoff_delay)
