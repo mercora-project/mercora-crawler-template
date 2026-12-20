@@ -1,10 +1,13 @@
 import json
 from unittest.mock import MagicMock
 from scrapy.crawler import Crawler
+from scrapy.http import TextResponse
+from scrapy.spidermiddlewares.httperror import HttpError
 from scrapy.utils.project import get_project_settings
+from twisted.python.failure import Failure
 
 from {{ store_slug }}.items import DiscoveredUrlItem, ProductDetailItem
-from {{ store_slug }}.middlewares import LARGE_BODY_SKIP_BYTES, is_store_blocked
+from {{ store_slug }}.middlewares import LARGE_BODY_SKIP_BYTES, compute_retry_backoff, is_store_blocked
 from {{ store_slug }}.pipelines import RedisIngestionPipeline
 from {{ store_slug }}.services.contracts import ProductDetail, ScrapedListingRecord, get_store_id
 from {{ store_slug }}.services.redis_service import RedisService
@@ -116,3 +119,32 @@ def test_is_store_blocked_skips_json_and_large_bodies():
     assert is_store_blocked(small_cf_html, status=200, headers={"Content-Type": "text/html"}) is True
     assert is_store_blocked(b"{}", status=403, headers={"Content-Type": "application/json"}) is True
     assert is_store_blocked(json_payload, status=200, headers={"Content-Type": "application/json", "cf-mitigated": "challenge"}) is True
+
+
+def test_compute_retry_backoff_and_clamping():
+    d0 = compute_retry_backoff(0, base_delay=2.0, max_delay=30.0, jitter=0.5)
+    d1 = compute_retry_backoff(1, base_delay=2.0, max_delay=30.0, jitter=0.5)
+    d2 = compute_retry_backoff(2, base_delay=2.0, max_delay=30.0, jitter=0.5)
+    d_max = compute_retry_backoff(5, base_delay=2.0, max_delay=30.0, jitter=0.5)
+    assert d0 == 2.5
+    assert d1 == 4.5
+    assert d2 == 8.5
+    assert d_max == 30.0
+
+    assert compute_retry_backoff(0, retry_after="12", base_delay=2.0, max_delay=30.0) == 12.0
+    assert compute_retry_backoff(0, retry_after="120", base_delay=2.0, max_delay=30.0) == 30.0
+
+
+def test_product_spider_errback_logs_http_status(caplog):
+    spider = ProductSpider(skus="SKU123", save_to_redis="false")
+    resp = TextResponse(
+        url="https://{{ allowed_domain }}/product/SKU123/",
+        status=429,
+        body="Too Many Requests",
+        encoding="utf-8",
+    )
+    failure = Failure(HttpError(resp, "Ignoring non-200 response"))
+    with caplog.at_level("ERROR"):
+        spider.handle_request_error(failure)
+    assert "status=429" in caplog.text
+    assert "SKU123" in caplog.text

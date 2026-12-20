@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import random
 import uuid
 from typing import Dict, Optional, Union
 
@@ -53,6 +54,8 @@ def build_ajax_headers(referer: str) -> Dict[str, str]:
 
 
 LARGE_BODY_SKIP_BYTES = 30_000
+DEFAULT_RETRY_BACKOFF_BASE = 2.0
+DEFAULT_RETRY_BACKOFF_MAX = 30.0
 
 
 def _get_header_ci(headers: Optional[Dict], name: str) -> str:
@@ -64,6 +67,28 @@ def _get_header_ci(headers: Optional[Dict], name: str) -> str:
         if key == target:
             return v.decode("utf-8", errors="ignore") if isinstance(v, bytes) else str(v or "")
     return ""
+
+
+def compute_retry_backoff(
+    retry_attempt: int,
+    retry_after: Optional[str] = None,
+    base_delay: float = DEFAULT_RETRY_BACKOFF_BASE,
+    max_delay: float = DEFAULT_RETRY_BACKOFF_MAX,
+    jitter: Optional[float] = None,
+) -> float:
+    if retry_after is not None:
+        raw = str(retry_after).strip()
+        if raw:
+            try:
+                parsed = float(raw)
+                if parsed >= 0:
+                    return min(max_delay, parsed)
+            except ValueError:
+                pass
+
+    attempt = max(0, int(retry_attempt))
+    jitter_val = random.uniform(0.2, 0.8) if jitter is None else max(0.0, float(jitter))
+    return min(max_delay, (base_delay * (2 ** attempt)) + jitter_val)
 
 
 def is_store_blocked(
@@ -103,6 +128,8 @@ class CurlCffiDownloaderMiddleware:
         rotate_every: int = 15,
         warmup_enabled: bool = True,
         warmup_url: str = "https://{{ allowed_domain }}/",
+        retry_backoff_base: float = DEFAULT_RETRY_BACKOFF_BASE,
+        retry_backoff_max: float = DEFAULT_RETRY_BACKOFF_MAX,
     ):
         self.impersonate = impersonate
         self.timeout = timeout
@@ -110,6 +137,8 @@ class CurlCffiDownloaderMiddleware:
         self.rotate_every = rotate_every
         self.warmup_enabled = warmup_enabled
         self.warmup_url = warmup_url
+        self.retry_backoff_base = retry_backoff_base
+        self.retry_backoff_max = retry_backoff_max
 
         self.session: Optional[AsyncSession] = None
         self.session_id = self._new_session_id()
@@ -127,6 +156,8 @@ class CurlCffiDownloaderMiddleware:
         rotate_every = settings.getint("PROXY_ROTATE_EVERY", 15)
         warmup_enabled = settings.getbool("SESSION_WARMUP_ENABLED", True)
         warmup_url = settings.get("SESSION_WARMUP_URL", "https://{{ allowed_domain }}/")
+        retry_backoff_base = settings.getfloat("RETRY_BACKOFF_BASE", DEFAULT_RETRY_BACKOFF_BASE)
+        retry_backoff_max = settings.getfloat("RETRY_BACKOFF_MAX", DEFAULT_RETRY_BACKOFF_MAX)
 
         mw = cls(
             impersonate=impersonate,
@@ -135,6 +166,8 @@ class CurlCffiDownloaderMiddleware:
             rotate_every=rotate_every,
             warmup_enabled=warmup_enabled,
             warmup_url=warmup_url,
+            retry_backoff_base=retry_backoff_base,
+            retry_backoff_max=retry_backoff_max,
         )
         crawler.signals.connect(mw.spider_closed, signal=signals.spider_closed)
         return mw
@@ -251,17 +284,34 @@ class CurlCffiDownloaderMiddleware:
         final_url = str(res.url or request.url)
         status = res.status_code
 
-        if is_store_blocked(res.content, status, headers=dict(res.headers)):
-            logger.warning("{{ store_name }} block/CAPTCHA detected for %s (status=%d); scheduling session rotation", final_url, status)
+        raw_headers = dict(res.headers)
+        if is_store_blocked(res.content, status, headers=raw_headers):
+            retry_attempt = int(request.meta.get("retry_times", 0) or 0)
+            retry_after = _get_header_ci(raw_headers, "retry-after")
+            backoff_delay = compute_retry_backoff(
+                retry_attempt,
+                retry_after=retry_after,
+                base_delay=self.retry_backoff_base,
+                max_delay=self.retry_backoff_max,
+            )
+            logger.warning(
+                "{{ store_name }} block/CAPTCHA detected for %s (status=%d, retry=%d); backing off %.2fs and scheduling session rotation",
+                final_url,
+                status,
+                retry_attempt,
+                backoff_delay,
+            )
             async with self._lock:
                 if self.session is session:
                     self._force_rotate = True
             if status == 200:
                 status = 503
+            if backoff_delay > 0:
+                await asyncio.sleep(backoff_delay)
 
         clean_headers = {
             k: v
-            for k, v in dict(res.headers).items()
+            for k, v in raw_headers.items()
             if (k.encode("utf-8") if isinstance(k, str) else k).lower() not in STRIP_RESPONSE_HEADERS
         }
 
