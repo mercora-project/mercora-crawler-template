@@ -271,7 +271,7 @@ class ProductSpider(scrapy.Spider):
             self.idle_since = time.monotonic()
 
         if not self.daemon_mode:
-            if self._idle_timeout_arg is not None and self._idle_timeout_arg > 0:
+            if self.idle_timeout > 0:
                 if (time.monotonic() - self.idle_since) < self.idle_timeout:
                     if self.daemon_poll_interval > 0:
                         time.sleep(min(self.daemon_poll_interval, self.idle_timeout))

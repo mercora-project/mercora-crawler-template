@@ -1,8 +1,10 @@
+import json
 from unittest.mock import MagicMock
 from scrapy.crawler import Crawler
 from scrapy.utils.project import get_project_settings
 
 from {{ store_slug }}.items import DiscoveredUrlItem, ProductDetailItem
+from {{ store_slug }}.middlewares import LARGE_BODY_SKIP_BYTES, is_store_blocked
 from {{ store_slug }}.pipelines import RedisIngestionPipeline
 from {{ store_slug }}.services.contracts import ProductDetail, ScrapedListingRecord, get_store_id
 from {{ store_slug }}.services.redis_service import RedisService
@@ -98,3 +100,19 @@ def test_redis_service_keys_and_start_job():
 
     mock_client.lpop.return_value = '["{{ country_code }}"]'
     assert svc.pop_start_job("{{ store_slug }}") == {"countries": ["{{ country_code }}"]}
+
+
+def test_is_store_blocked_skips_json_and_large_bodies():
+    json_payload = json.dumps({"title": "Access Denied: Just a moment"}).encode("utf-8")
+    assert is_store_blocked(json_payload, status=200, headers={"Content-Type": "application/json; charset=utf-8"}) is False
+
+    xml_payload = b"<url><loc>https://{{ allowed_domain }}/access-denied-123.html</loc></url><!-- Just a moment... -->"
+    assert is_store_blocked(xml_payload, status=200, headers={"Content-Type": "application/xml"}) is False
+
+    large_html = ("<html><body>Access Denied " + ("x" * LARGE_BODY_SKIP_BYTES) + "</body></html>").encode("utf-8")
+    assert is_store_blocked(large_html, status=200, headers={"Content-Type": "text/html"}) is False
+
+    small_cf_html = b"<html><title>Just a moment...</title></html>"
+    assert is_store_blocked(small_cf_html, status=200, headers={"Content-Type": "text/html"}) is True
+    assert is_store_blocked(b"{}", status=403, headers={"Content-Type": "application/json"}) is True
+    assert is_store_blocked(json_payload, status=200, headers={"Content-Type": "application/json", "cf-mitigated": "challenge"}) is True

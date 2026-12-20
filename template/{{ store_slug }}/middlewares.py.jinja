@@ -52,10 +52,42 @@ def build_ajax_headers(referer: str) -> Dict[str, str]:
     }
 
 
-def is_store_blocked(body: Union[bytes, str], status: int = 200) -> bool:
+LARGE_BODY_SKIP_BYTES = 30_000
+
+
+def _get_header_ci(headers: Optional[Dict], name: str) -> str:
+    if not headers:
+        return ""
+    target = name.lower()
+    for k, v in headers.items():
+        key = k.decode("utf-8", errors="ignore").lower() if isinstance(k, bytes) else str(k).lower()
+        if key == target:
+            return v.decode("utf-8", errors="ignore") if isinstance(v, bytes) else str(v or "")
+    return ""
+
+
+def is_store_blocked(
+    body: Union[bytes, str],
+    status: int = 200,
+    headers: Optional[Dict] = None,
+    content_type: Optional[str] = None,
+) -> bool:
     if status in ROTATE_STATUS_CODES:
         return True
-    if isinstance(body, bytes):
+
+    cf_mitigated = _get_header_ci(headers, "cf-mitigated").strip().lower()
+    if cf_mitigated == "challenge":
+        return True
+
+    if status == 200:
+        ctype = (content_type if content_type is not None else _get_header_ci(headers, "content-type")).lower()
+        if "application/json" in ctype or "xml" in ctype:
+            return False
+        body_len = len(body) if isinstance(body, (bytes, bytearray)) else len((body or "").encode("utf-8", errors="ignore"))
+        if body_len > LARGE_BODY_SKIP_BYTES:
+            return False
+
+    if isinstance(body, (bytes, bytearray)):
         text = body.decode("utf-8", errors="ignore")
     else:
         text = body or ""
@@ -218,9 +250,8 @@ class CurlCffiDownloaderMiddleware:
 
         final_url = str(res.url or request.url)
         status = res.status_code
-        body_text = res.content.decode("utf-8", errors="ignore") if isinstance(res.content, bytes) else str(res.content or "")
 
-        if is_store_blocked(body_text, status):
+        if is_store_blocked(res.content, status, headers=dict(res.headers)):
             logger.warning("{{ store_name }} block/CAPTCHA detected for %s (status=%d); scheduling session rotation", final_url, status)
             async with self._lock:
                 if self.session is session:
