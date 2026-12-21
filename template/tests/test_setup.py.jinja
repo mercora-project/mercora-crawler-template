@@ -277,3 +277,44 @@ def test_middleware_refcounted_rotation_never_closes_inflight_session(monkeypatc
     # Session 1 must finish its request BEFORE being closed
     assert events.index(("end", 1)) < events.index(("close", 1))
     assert events.index(("start", 2)) < events.index(("end", 1))
+
+
+def test_category_urls_daemon_stays_alive_and_consumes_start_url_trigger(monkeypatch):
+    import pytest
+    from scrapy.exceptions import DontCloseSpider
+    from {{ store_slug }}.spiders.category_url_spider import CategoryUrlSpider
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "{{ store_slug }}.settings")
+    settings = get_project_settings()
+    crawler = Crawler(CategoryUrlSpider, settings)
+
+    # Daemon mode stays alive on spider_idle and consumes a start_url trigger
+    spider = CategoryUrlSpider.from_crawler(crawler, countries="{{ country_code }}", save_to_redis="true")
+    mock_svc = MagicMock()
+    mock_svc.get_start_url_key.return_value = "mercora:{{ store_slug }}:start_url"
+    mock_svc.pop_start_job.side_effect = [None, {"country": "{{ country_code }}"}]
+    spider.redis_service = mock_svc
+    spider.daemon_mode = True
+    spider.daemon_poll_interval = 0.0
+    spider.crawler.engine = MagicMock()
+    spider.categories_map = {"cat1": {"id": "cat1", "name": "Cat 1", "url": "https://{{ allowed_domain }}/cat1/"}}
+    spider.target_categories = list(spider.categories_map.values())
+
+    with pytest.raises(DontCloseSpider):
+        spider.spider_idle()
+    assert spider.crawler.engine.crawl.call_count == 0
+
+    with pytest.raises(DontCloseSpider):
+        spider.spider_idle()
+    assert spider.crawler.engine.crawl.call_count >= 1
+    assert spider.active_job_countries == ["{{ country_code }}"]
+
+    # Explicit one_shot mode exits cleanly without raising DontCloseSpider
+    one_shot_spider = CategoryUrlSpider.from_crawler(crawler, countries="{{ country_code }}", one_shot="true")
+    assert one_shot_spider.daemon_mode is False
+    assert one_shot_spider.spider_idle() is None
+
+    # save_to_redis=false also disables daemon mode cleanly
+    dry_spider = CategoryUrlSpider.from_crawler(crawler, countries="{{ country_code }}", save_to_redis="false")
+    assert dry_spider.daemon_mode is False
+    assert dry_spider.spider_idle() is None
