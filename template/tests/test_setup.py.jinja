@@ -318,3 +318,42 @@ def test_category_urls_daemon_stays_alive_and_consumes_start_url_trigger(monkeyp
     dry_spider = CategoryUrlSpider.from_crawler(crawler, countries="{{ country_code }}", save_to_redis="false")
     assert dry_spider.daemon_mode is False
     assert dry_spider.spider_idle() is None
+
+
+def test_validate_gtin_rejects_restricted_prefixes():
+    from {{ store_slug }}.services.tools import validate_gtin
+
+    # GS1 restricted-circulation / retailer-internal prefixes rejected even with valid check digits
+    assert validate_gtin("2002820120010") is False  # EAN-13 starting with 20
+    assert validate_gtin("0200000000018") is False  # EAN-13 starting with 02
+    assert validate_gtin("0400000000012") is False  # EAN-13 starting with 04
+    assert validate_gtin("200000000006") is False   # UPC-A starting with 2
+    assert validate_gtin("020000000008") is True    # UPC-A starting with 0 is allowed
+    assert validate_gtin("02000006") is False       # EAN-8 starting with 0
+    assert validate_gtin("12002820120017") is False # GTIN-14 with inner 20 prefix
+    # Standard valid global barcodes preserved
+    assert validate_gtin("9780132350884") is True
+    assert validate_gtin("072067160003") is True
+
+
+def test_post_empty_200_response_triggers_retry_503(monkeypatch):
+    class EmptyPostFakeSession:
+        async def request(self, **kwargs):
+            return SimpleNamespace(
+                status_code=200,
+                content=b"",
+                headers={"Content-Type": "application/json"},
+                url=kwargs["url"],
+            )
+
+        async def close(self):
+            pass
+
+    async def fake_create_and_warmup(proxy):
+        return EmptyPostFakeSession()
+
+    mw = CurlCffiDownloaderMiddleware(warmup_enabled=False, download_delay=0.0)
+    monkeypatch.setattr(mw, "_create_and_warmup_session", fake_create_and_warmup)
+    req = Request(url="https://{{ allowed_domain }}/api/search", method="POST", body=b"{}")
+    res = asyncio.run(mw.process_request(req))
+    assert res.status == 503
