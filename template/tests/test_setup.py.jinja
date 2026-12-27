@@ -357,3 +357,27 @@ def test_post_empty_200_response_triggers_retry_503(monkeypatch):
     req = Request(url="https://{{ allowed_domain }}/api/search", method="POST", body=b"{}")
     res = asyncio.run(mw.process_request(req))
     assert res.status == 503
+
+
+def test_product_spider_refresh_bypass_and_country_scoped_seen_keys(monkeypatch):
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "{{ store_slug }}.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="all", save_to_redis="false")
+    assert "{{ country_code }}" in spider.target_countries
+
+    mock_svc = MagicMock()
+    spider.redis_service = mock_svc
+    spider.seen_keys = {("{{ country_code }}", "SKU123")}
+    mock_svc.is_crawled.return_value = True
+    mock_svc.pop_crawl_targets.side_effect = [
+        [
+            {"sku": "SKU123", "country_code": "{{ country_code }}"},
+            {"sku": "SKU123", "country_code": "{{ country_code }}", "job_type": "refresh"},
+        ],
+        [],
+    ]
+    batch = spider._pop_redis_batch()
+    assert [(b["country_code"], b["sku"], b.get("job_type")) for b in batch] == [
+        ("{{ country_code }}", "SKU123", "refresh"),
+    ]
